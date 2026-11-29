@@ -809,9 +809,10 @@ def run_check(state, tg):
     seeded = set(state["seeded"])
     candidates, seen = [], set()
     for job in all_jobs:
-        if (job.uid in seen or job.feed not in seeded or job.uid in state["jobs"]
-                or not title_ok(job.title)):
-            continue
+        rec = state["jobs"].get(job.uid)
+        if (job.uid in seen or job.feed not in seeded or not title_ok(job.title)
+                or (rec and (rec.get("rej") or not is_repost(job, rec, time.time())))):
+            continue  # only new jobs and reposts need checking
         seen.add(job.uid)
         candidates.append(job)
     assess_jobs(candidates[:C.MAX_DESCRIPTIONS_PER_CHECK], state)
@@ -872,6 +873,18 @@ def apply_backfill(state, tg, backfill):
         log(f"  re-checked {len(backfill)} earlier alerts, removed {removed} from the checklist")
 
 
+def is_repost(job, rec, now):
+    """Has an already-seen job been posted again?"""
+    if job.source == "mcf":
+        # Employer reposted: same job, newer posting date.
+        return bool(job.posted_key and rec.get("posted") and job.posted_key > rec["posted"])
+    if job.source == "linkedin":
+        # An old job id is back in "recently posted" results.
+        return (now - rec["first"] > C.REPOST_MIN_AGE_HOURS * 3600
+                and now - rec.get("alerted", 0) > C.REPOST_MIN_AGE_HOURS * 3600)
+    return False
+
+
 def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
     # LinkedIn health: warn once if it keeps failing (likely blocked).
     meta = state["meta"]
@@ -901,44 +914,55 @@ def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
         tkey = f"{norm(job.title)}|{norm(job.company)}"
         rec = state["jobs"].get(job.uid)
 
+        def decide():
+            """Why to skip `job` (str), "" to alert it, None to retry next check."""
+            reason = job_rejection(job)
+            if reason is None:
+                # Not fully checked yet (page didn't load, or over this check's
+                # limit). If LinkedIn's company page keeps failing, give up on the
+                # size after 3 tries.
+                tries = state["pending"][job.uid] = state["pending"].get(job.uid, 0) + 1
+                if not (job.verdict and tries >= 3):
+                    return None
+                job.company_verdict = E.Verdict(None, None, "Company size unknown")
+                reason = job_rejection(job)
+            state["pending"].pop(job.uid, None)
+            return reason
+
         if rec:
-            repost = False
-            if job.source == "mcf" and job.posted_key and rec.get("posted") and job.posted_key > rec["posted"]:
-                repost = True  # employer reposted: new posting date, same job
-            if (job.source == "linkedin"
-                    and now - rec["first"] > C.REPOST_MIN_AGE_HOURS * 3600
-                    and now - rec.get("alerted", 0) > C.REPOST_MIN_AGE_HOURS * 3600):
-                repost = True  # old job id is back in "recently posted"
             rec["last"] = now
+            if not silent and not rec.get("rej") and is_repost(job, rec, now):
+                # Reposts go through the same checks as new jobs.
+                reason = decide()
+                if reason is None:
+                    unread += 1
+                    continue  # left as is, so it's retried next check
+                rec["alerted"] = now
+                if job.posted_key:
+                    rec["posted"] = max(job.posted_key, rec.get("posted") or "")
+                if reason:
+                    rec["rej"] = reason
+                    sme += reason != job.verdict.label
+                    too_senior += reason == job.verdict.label
+                    continue
+                alerts.append((job, "repost", None, None))
+                continue
             if job.posted_key:
                 rec["posted"] = max(job.posted_key, rec.get("posted") or "")
-            if repost and not silent and not rec.get("rej"):
-                rec["alerted"] = now
-                alerts.append((job, "repost", None, None))
             continue
 
         prev = state["titles"].get(tkey)
         if not silent:
-            reason = job_rejection(job)
+            reason = decide()
             if reason is None:
-                # Not fully checked yet (page didn't load, or over this check's
-                # limit): not recorded, so it's retried next check. If LinkedIn's
-                # company page keeps failing, give up on the size after 3 tries.
-                tries = state["pending"][job.uid] = state["pending"].get(job.uid, 0) + 1
-                if not (job.verdict and tries >= 3):
-                    unread += 1
-                    continue
-                job.company_verdict = E.Verdict(None, None, "Company size unknown")
-                reason = job_rejection(job)
-            state["pending"].pop(job.uid, None)
+                unread += 1
+                continue  # not recorded, so it's retried next check
             if reason:
                 # Needs too much experience, or an SME: remember it so it's never alerted.
                 state["jobs"][job.uid] = {"first": now, "last": now, "alerted": 0,
                                           "posted": job.posted_key, "rej": reason}
-                if reason == job.verdict.label:
-                    too_senior += 1
-                else:
-                    sme += 1
+                sme += reason != job.verdict.label
+                too_senior += reason == job.verdict.label
                 continue
         state["jobs"][job.uid] = {"first": now, "last": now, "alerted": now, "posted": job.posted_key}
         state["titles"].setdefault(tkey, now)
