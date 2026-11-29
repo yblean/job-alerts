@@ -75,6 +75,10 @@ class Job:
     extra: str = ""        # e.g. salary
     desc: str = ""         # job description text, when the listing includes it
     verdict: object = None  # experience.Verdict once the description was read
+    company_verdict: object = None  # Verdict on company size (SME filter)
+    company_slug: str = ""  # LinkedIn company page id
+    employer: str = ""      # actual employer, when posted by someone else
+    agency: bool = False    # posted by a recruitment agency
 
     @property
     def source(self):
@@ -267,34 +271,55 @@ def html_to_text(s):
     return BeautifulSoup(s or "", "html.parser").get_text("\n", strip=True)
 
 
-def fetch_description(source, feed, job_id, url):
-    """Full description text for one job, or None if it couldn't be fetched."""
+def li_fetch(url):
+    """GET a public LinkedIn page. Returns its HTML, "" if it doesn't exist, None on failure."""
+    for attempt in range(3):
+        try:
+            r = SESSION.get(url, timeout=25)
+            if r.status_code == 200:
+                return r.text
+            if r.status_code in (404, 410):
+                return ""
+        except requests.RequestException:
+            pass
+        time.sleep(8 * (attempt + 1) + random.uniform(0, 3))
+    return None
+
+
+def fetch_description(job):
+    """Full description text for one job, or None if it couldn't be fetched.
+    Also notes who the employer is (company page link, agency or not)."""
+    source = job.source
     if source == "linkedin":
-        for attempt in range(3):
-            try:
-                r = SESSION.get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}", timeout=25)
-                if r.status_code == 200:
-                    el = BeautifulSoup(r.text, "html.parser").select_one(
-                        ".show-more-less-html__markup, .description__text")
-                    return el.get_text("\n", strip=True) if el else ""
-                if r.status_code in (404, 410):
-                    return ""  # taken down
-            except requests.RequestException:
-                pass
-            time.sleep(8 * (attempt + 1) + random.uniform(0, 3))
-        return None
+        page = li_fetch(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job.id}")
+        if not page:
+            return page
+        soup = BeautifulSoup(page, "html.parser")
+        link = soup.select_one("a.topcard__org-name-link, a[data-tracking-control-name*='org-name']")
+        m = re.search(r"linkedin\.com/company/([^/?#]+)", link.get("href", "")) if link else None
+        if m:
+            job.company_slug = m.group(1)
+        el = soup.select_one(".show-more-less-html__markup, .description__text")
+        return el.get_text("\n", strip=True) if el else ""
     try:
         if source == "mcf":
-            r = SESSION.get(f"https://api.mycareersfuture.gov.sg/v2/jobs/{job_id}", timeout=25)
+            r = SESSION.get(f"https://api.mycareersfuture.gov.sg/v2/jobs/{job.id}", timeout=25)
             r.raise_for_status()
             j = r.json()
+            posted = j.get("postedCompany") or {}
+            hiring = j.get("hiringCompany") or {}
+            if hiring.get("name"):
+                job.employer = hiring["name"]
+            ssic = f"{posted.get('ssicDescription2020', '')} {posted.get('ssicDescription', '')}"
+            if (j.get("metadata") or {}).get("isPostedOnBehalf") or AGENCY_RE.search(ssic):
+                job.agency = True
             text = html_to_text(j.get("description", ""))
             if j.get("minimumYearsExperience") is not None:  # employer-filled field
                 text += f"\nMinimum {j['minimumYearsExperience']} years of experience."
             return text
         if source == "greenhouse":
-            token = feed.split(":", 1)[1]
-            r = SESSION.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs/{job_id}", timeout=25)
+            token = job.feed.split(":", 1)[1]
+            r = SESSION.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs/{job.id}", timeout=25)
             r.raise_for_status()
             return html_to_text(html.unescape(r.json().get("content", "")))
     except (requests.RequestException, ValueError):
@@ -302,21 +327,137 @@ def fetch_description(source, feed, job_id, url):
     return None
 
 
-def assess_jobs(jobs):
-    """Reads the descriptions of `jobs` and sets job.verdict (left None if unreadable)."""
+# ─────────────────────────── Company size (SME filter) ───────────────────────────
+
+AGENCY_RE = re.compile(r"employment agenc|recruit|placement|manpower|staffing|head ?hunt|executive search", re.I)
+AGENCY_INDUSTRY_RE = re.compile(r"staffing|recruit|human resources services|executive search", re.I)
+# Agency posts often hide the employer but say how big it is.
+LARGE_EMPLOYER_RE = re.compile(
+    r"\bMNCs?\b|multi-?national|fortune\s*500|global (?:bank|leader|company|firm|organi[sz]ation|"
+    r"technology|tech|player|giant)|(?:SGX|NYSE|NASDAQ)[- ]listed|listed company|"
+    r"(?:large|leading|established|major|reputable) (?:local |international |global )?"
+    r"(?:organi[sz]ation|company|corporation|bank|conglomerate|group)|"
+    r"government|statutory board|public sector|ministry", re.I)
+CAREER_SITE_SOURCES = ("greenhouse", "lever", "ashby")  # the hand-picked big companies
+
+
+def size_upper(size_text):
+    """'51-200 employees' -> 200, '10,001+ employees' -> 10**9, '' -> None."""
+    nums = [int(n.replace(",", "")) for n in re.findall(r"\d[\d,]*", size_text or "")]
+    if not nums:
+        return None
+    return 10**9 if "+" in size_text else max(nums)
+
+
+def company_page(url):
+    """Size, industry and name from a LinkedIn company page. {} if it doesn't exist, None on failure."""
+    page = li_fetch(url)
+    if page is None:
+        return None
+    soup = BeautifulSoup(page, "html.parser")
+
+    def field(key):
+        el = soup.select_one(f'div[data-test-id="about-us__{key}"] dd')
+        return el.get_text(" ", strip=True) if el else ""
+    name_el = soup.select_one("h1")
+    size = field("size")
+    if not size:
+        return {}
+    return {"name": name_el.get_text(" ", strip=True) if name_el else "", "size": size,
+            "industry": field("industry") or field("industries")}
+
+
+NAME_NOISE = {"pte", "ltd", "limited", "private", "inc", "llp", "llc", "corp", "corporation",
+              "co", "singapore", "sg", "the"}
+
+
+def lookup_company(state, slug=None, name=None):
+    """Company info from LinkedIn, cached in the state. {} if not found, None on failure."""
+    cache = state.setdefault("companies", {})
+    key = f"li:{slug}" if slug else f"name:{norm(name or '')}"
+    hit = cache.get(key)
+    if hit is not None and time.time() - hit.get("at", 0) < 90 * 86400:
+        return hit
+    if slug:
+        info = company_page(f"https://www.linkedin.com/company/{slug}")
+        time.sleep(random.uniform(1, 2))
+    else:
+        # No company link (e.g. MyCareersFuture): guess the LinkedIn page from the name.
+        words = re.sub(r"\((?:s|singapore|sg)\)|[^a-z0-9& ]+", " ", (name or "").lower()).split()
+        words = [w for w in words if w not in NAME_NOISE]
+        info = {}
+        for guess in dict.fromkeys(["-".join(words), "".join(words)]):
+            if not guess:
+                continue
+            got = company_page(f"https://www.linkedin.com/company/{guess}")
+            time.sleep(random.uniform(1, 2))
+            if got is None:
+                return None
+            a, b = norm(got.get("name", "")), norm(name or "")
+            if got and a and b and (a == b or a.startswith(b) or b.startswith(a)):
+                info = got
+                break
+    if info is None:
+        return None
+    info = dict(info, at=time.time())
+    cache[key] = info
+    return info
+
+
+def assess_company(state, job, text):
+    """Sets job.company_verdict: ok True (big enough), False (SME), None (unknown).
+    Left unset if LinkedIn couldn't be reached, so it's retried next check."""
+    if job.source in CAREER_SITE_SOURCES:
+        job.company_verdict = E.Verdict(True, None, "")
+        return
+    if job.source == "linkedin" and job.company_slug:
+        info = lookup_company(state, slug=job.company_slug)
+    else:
+        info = lookup_company(state, name=job.employer or job.company)
+    if info is None:
+        return
+    agency = job.agency or bool(AGENCY_INDUSTRY_RE.search(info.get("industry", "")))
+    if agency:
+        if LARGE_EMPLOYER_RE.search(text or "") or LARGE_EMPLOYER_RE.search(job.title):
+            job.company_verdict = E.Verdict(True, None, "via recruiter, for a large company / MNC")
+        else:
+            job.company_verdict = E.Verdict(None, None, "Recruitment agency, employer size unknown")
+        return
+    upper = size_upper(info.get("size", ""))
+    if upper is None:
+        job.company_verdict = E.Verdict(None, None, "Company size unknown")
+    elif upper <= C.SME_MAX_EMPLOYEES:
+        job.company_verdict = E.Verdict(False, None, f"SME ({info['size']})")
+    else:
+        job.company_verdict = E.Verdict(True, None, info["size"])
+
+
+def assess_jobs(jobs, state):
+    """Reads each job's description (sets job.verdict) and, for jobs that pass the
+    experience check, the company's size (sets job.company_verdict).
+    Either is left None if it couldn't be read, so the job is retried next check."""
     def one(job):
+        try:
+            check(job)
+        except Exception as e:  # one odd page must not break the whole check
+            log(f"  couldn't check {job.uid}: {type(e).__name__} {str(e)[:120]}")
+
+    def check(job):
         if job.source in ("lever", "ashby"):  # description came with the listing
             text = job.desc
         else:
-            text = fetch_description(job.source, job.feed, job.id, job.url)
-        if text is not None:
-            job.verdict = E.assess(text, job.title)
+            text = fetch_description(job)
+        if text is None:
+            return
+        job.verdict = E.assess(text, job.title)
+        if C.EXCLUDE_SME and verdict_passes(job.verdict):
+            assess_company(state, job, text)
 
-    linkedin = [j for j in jobs if j.source == "linkedin"]
-    others = [j for j in jobs if j.source != "linkedin"]
+    on_linkedin = [j for j in jobs if j.source in ("linkedin", "mcf")]  # both look things up on LinkedIn
+    others = [j for j in jobs if j.source not in ("linkedin", "mcf")]
     with ThreadPoolExecutor(max_workers=6) as pool:
         others_done = pool.map(one, others)
-        for job in linkedin:  # one at a time, politely
+        for job in on_linkedin:  # one at a time, politely
             one(job)
             time.sleep(random.uniform(1, 2))
         list(others_done)
@@ -324,6 +465,24 @@ def assess_jobs(jobs):
 
 def verdict_passes(v):
     return v.ok is True or (v.ok is None and C.ALERT_WHEN_EXPERIENCE_UNCLEAR)
+
+
+def company_passes(v):
+    return v.ok is True or (v.ok is None and C.ALERT_WHEN_COMPANY_SIZE_UNKNOWN)
+
+
+def job_rejection(job):
+    """Why `job` shouldn't be alerted (str), "" if it should, None if not fully checked yet."""
+    if job.verdict is None:
+        return None
+    if not verdict_passes(job.verdict):
+        return job.verdict.label
+    if C.EXCLUDE_SME:
+        if job.company_verdict is None:
+            return None
+        if not company_passes(job.company_verdict):
+            return job.company_verdict.label
+    return ""
 
 
 # ─────────────────────────── Telegram ───────────────────────────
@@ -411,7 +570,7 @@ def fmt_alert(rec):
     grad = " 🎓" if GRAD_RE.search(rec["title"]) else ""
     lines = [f"{head} · {SOURCE_LABEL.get(rec['source'], rec['source'])}",
              f"<b>{e(rec['title'])}</b>{grad}",
-             f"🏢 {e(rec['company'])}"]
+             f"🏢 {e(rec['company'])}" + (f" · {e(rec['co'])}" if rec.get("co") else "")]
     if rec.get("location"):
         lines.append(f"📍 {e(rec['location'])}")
     if rec.get("posted"):
@@ -592,6 +751,8 @@ def load_state():
     state.setdefault("titles", {})    # normalised title|company -> first seen
     state.setdefault("seeded", [])    # feeds whose backlog was recorded silently
     state.setdefault("tracked", {})   # short id -> alerted job + your status (checklist)
+    state.setdefault("pending", {})   # uid -> checks it waited for a page to load
+    state.setdefault("companies", {})  # LinkedIn company info cache
     state.setdefault("meta", {})
     return state
 
@@ -604,6 +765,9 @@ def save_state(state):
         keep = time.time() - 120 * 86400  # applied jobs are kept longer, for /applied
         state["tracked"] = {k: v for k, v in state["tracked"].items()
                             if v["alerted"] >= (keep if v["status"] in ("applied", "interview") else cutoff)}
+        state["companies"] = {k: v for k, v in state["companies"].items()
+                              if v.get("at", 0) >= time.time() - 90 * 86400}
+        state["pending"] = {k: v for k, v in state["pending"].items() if k not in state["jobs"]}
         STATE_FILE.parent.mkdir(exist_ok=True)
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, separators=(",", ":"), sort_keys=True, ensure_ascii=False),
@@ -650,33 +814,38 @@ def run_check(state, tg):
             continue
         seen.add(job.uid)
         candidates.append(job)
-    assess_jobs(candidates[:C.MAX_DESCRIPTIONS_PER_CHECK])
+    assess_jobs(candidates[:C.MAX_DESCRIPTIONS_PER_CHECK], state)
 
-    # Also re-check a few jobs alerted before this check existed.
+    # Also re-check a few jobs alerted before these checks existed.
     backfill = backfill_jobs(state)
-    assess_jobs([job for _, job in backfill])
+    assess_jobs([job for _, job in backfill], state)
 
     with STATE_LOCK:
         apply_backfill(state, tg, backfill)
         return process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0)
 
 
-BACKFILL_PER_CHECK = 15
+BACKFILL_PER_CHECK = 12
 
 
 def backfill_jobs(state):
-    """(short id, Job) for already-alerted jobs whose experience wasn't checked yet."""
+    """(short id, Job) for already-alerted jobs not yet checked for experience and company size."""
     out = []
     for sid, r in list(state["tracked"].items()):
-        if "exp" in r:
+        if r.get("removed") or ("exp" in r and ("co" in r or not C.EXCLUDE_SME)):
             continue
         url, src = r["url"], r["source"]
+        if src in ("lever", "ashby"):
+            r.setdefault("exp", "")
+            r["co"] = ""  # big company's own career site; nothing to re-check
+            continue
         m = (re.search(r"/jobs/view/(\d+)", url) if src == "linkedin"
              else re.search(r"([0-9a-f]{32})/?$", url) if src == "mcf"
              else re.search(r"greenhouse\.io/([^/?]+)/jobs/(\d+)", url) if src == "greenhouse"
              else None)
         if not m:
-            r["exp"] = ""  # can't re-read this one; leave it as is
+            r.setdefault("exp", "")  # can't re-read this one; leave it as is
+            r["co"] = ""
             continue
         feed, job_id = (f"greenhouse:{m.group(1)}", m.group(2)) if src == "greenhouse" else (src, m.group(1))
         out.append((sid, Job(feed, job_id, r["title"], r["company"], r.get("location", ""), url)))
@@ -689,11 +858,13 @@ def apply_backfill(state, tg, backfill):
     removed = 0
     for sid, job in backfill:
         r = state["tracked"].get(sid)
-        if r is None or job.verdict is None:
+        reason = job_rejection(job)
+        if r is None or reason is None:
             continue  # gone, or couldn't read it: try again next check
         r["exp"] = job.verdict.label
-        if not r["status"] and not verdict_passes(job.verdict):
-            r["removed"] = job.verdict.label
+        r["co"] = job.company_verdict.label if job.company_verdict else ""
+        if not r["status"] and reason:
+            r["removed"] = reason
             removed += 1
         if r.get("msg"):
             tg.edit(r["msg"], fmt_alert(r), [] if r.get("removed") else alert_buttons(sid, r["status"]))
@@ -720,7 +891,7 @@ def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
     seeded = set(state["seeded"])
     alerts = []  # (job, kind, title_key, previous_title_seen)
     seen_this_check = set()
-    kept = too_senior = unread = 0
+    kept = too_senior = sme = unread = 0
     for job in all_jobs:
         if job.uid in seen_this_check or not title_ok(job.title):
             continue
@@ -748,14 +919,26 @@ def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
 
         prev = state["titles"].get(tkey)
         if not silent:
-            if job.verdict is None:
-                unread += 1
-                continue  # description not read yet: not recorded, so retried next check
-            if not verdict_passes(job.verdict):
-                # Needs too much experience: remember it so it's never alerted.
+            reason = job_rejection(job)
+            if reason is None:
+                # Not fully checked yet (page didn't load, or over this check's
+                # limit): not recorded, so it's retried next check. If LinkedIn's
+                # company page keeps failing, give up on the size after 3 tries.
+                tries = state["pending"][job.uid] = state["pending"].get(job.uid, 0) + 1
+                if not (job.verdict and tries >= 3):
+                    unread += 1
+                    continue
+                job.company_verdict = E.Verdict(None, None, "Company size unknown")
+                reason = job_rejection(job)
+            state["pending"].pop(job.uid, None)
+            if reason:
+                # Needs too much experience, or an SME: remember it so it's never alerted.
                 state["jobs"][job.uid] = {"first": now, "last": now, "alerted": 0,
-                                          "posted": job.posted_key, "rej": job.verdict.label}
-                too_senior += 1
+                                          "posted": job.posted_key, "rej": reason}
+                if reason == job.verdict.label:
+                    too_senior += 1
+                else:
+                    sme += 1
                 continue
         state["jobs"][job.uid] = {"first": now, "last": now, "alerted": now, "posted": job.posted_key}
         state["titles"].setdefault(tkey, now)
@@ -775,6 +958,7 @@ def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
                "posted": job.posted_text, "extra": job.extra, "url": job.url,
                "source": job.source, "kind": kind, "alerted": now,
                "exp": job.verdict.label if job.verdict else old.get("exp", ""),
+               "co": job.company_verdict.label if job.company_verdict else old.get("co", ""),
                "status": old.get("status", ""), "status_at": old.get("status_at", 0), "msg": None}
         if i >= C.MAX_ALERTS_PER_CHECK:
             state["tracked"][sid] = rec  # no message of its own, but it's in /jobs
@@ -797,7 +981,7 @@ def process_jobs(state, tg, all_jobs, feeds_ok, li_ok, li_failed, t0):
     newly_seeded = feeds_ok - seeded
     state["seeded"] = sorted(seeded | feeds_ok)
     log(f"check done in {time.time() - t0:.0f}s: {len(all_jobs)} jobs fetched, {kept} match filters, "
-        f"{too_senior} skipped for experience, {unread} descriptions left for next check, "
+        f"{too_senior} skipped for experience, {sme} for company size, {unread} descriptions left for next check, "
         f"{sent} alerts sent | LinkedIn {li_ok} ok / {li_failed} failed | "
         f"{len(feeds_ok)} sources ok" + (f" | {len(newly_seeded)} new sources recorded silently" if newly_seeded else ""))
     return newly_seeded, kept

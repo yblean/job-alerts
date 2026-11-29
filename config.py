@@ -179,6 +179,18 @@ ALERT_WHEN_EXPERIENCE_UNCLEAR = False
 # Max job descriptions to read per check (the rest wait for the next check).
 MAX_DESCRIPTIONS_PER_CHECK = 60
 
+# ─────────────────────── Company size (SME filter) ────────────────
+# Skip jobs at SMEs. Company size comes from the company's LinkedIn page
+# (e.g. "51-200 employees"). Singapore defines an SME as up to 200
+# employees. The hand-picked companies in COMPANY_BOARDS are all large.
+EXCLUDE_SME = True
+SME_MAX_EMPLOYEES = 200
+
+# Jobs whose company size can't be found (no LinkedIn page), or posted by a
+# recruitment agency that doesn't say the client is an MNC or other large
+# organisation. False = skip them.
+ALERT_WHEN_COMPANY_SIZE_UNKNOWN = False
+
 # ─────────────────────────── Alerts ──────────────────────────────
 MAX_ALERTS_PER_CHECK = 25  # anything beyond is summarised in one message
 

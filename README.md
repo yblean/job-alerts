@@ -13,7 +13,15 @@ only alerts you if the experience it asks for is at most 1 year
 (`MAX_YEARS_EXPERIENCE`), or if it says fresh grads are welcome. Jobs that
 don't state any experience requirement are skipped too
 (`ALERT_WHEN_EXPERIENCE_UNCLEAR`). Each alert shows what it found, e.g.
-"📋 Needs 1 yr experience" or "📋 Fresh grads welcome". Each job is alerted once; the same job found on another
+"📋 Needs 1 yr experience" or "📋 Fresh grads welcome".
+
+**SMEs are skipped** (`EXCLUDE_SME`). The bot looks up each company's size
+on its LinkedIn page and drops companies with 200 or fewer employees
+(`SME_MAX_EMPLOYEES`, Singapore's SME definition). Recruitment-agency posts
+are kept only when the description says the client is an MNC or other
+large organisation. Companies whose size can't be found are skipped too
+(`ALERT_WHEN_COMPANY_SIZE_UNKNOWN`). Alerts show the size, e.g.
+"🏢 Shopee · 5,001-10,000 employees". Each job is alerted once; the same job found on another
 site is skipped. Explicit grad roles get a 🎓, and reposts are marked 🔁.
 
 Example alert:
